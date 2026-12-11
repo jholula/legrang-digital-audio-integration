@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.util import dt as dt_util
 
 from .const import (
     NUVO_BROWSE_ROOT,
@@ -275,6 +276,7 @@ class NuvoUpnpZone:
         self.media_image_url: str | None = None
         self.media_duration: int | None = None
         self.media_position: int | None = None
+        self.media_position_updated_at = None
         self.power_state: str | None = None
         self.model: str | None = None
         self.group_id: str = ""
@@ -1086,7 +1088,19 @@ class NuvoUpnpZone:
         if position:
             self.media_duration = _parse_duration(position.get("TrackDuration"))
             self.media_position = _parse_duration(position.get("RelTime"))
-            self._parse_metadata(position.get("TrackMetaData", ""))
+            if self.media_position is not None:
+                # The media card interpolates from this timestamp. Without it
+                # the elapsed clock renders as NaN:NaN.
+                self.media_position_updated_at = dt_util.utcnow()
+            # Spotify leaves TrackMetaData empty and puts the current song on
+            # GetMediaInfo CurrentURIMetaData instead.
+            track_meta = position.get("TrackMetaData", "")
+            if not track_meta.strip():
+                media = await self._soap(
+                    UPNP_SERVICE_AVTRANSPORT, "GetMediaInfo", {"InstanceID": 0}
+                )
+                track_meta = (media or {}).get("CurrentURIMetaData", "")
+            self._parse_metadata(track_meta)
 
     def _parse_metadata(self, didl: str):
         """Extract title/artist/album/art from DIDL-Lite metadata.
@@ -1116,6 +1130,8 @@ class NuvoUpnpZone:
         creator = None
         album = None
         image = None
+        description = None
+        long_description = None
         nsdk_raw = None
 
         for elem in root.iter():
@@ -1135,10 +1151,16 @@ class NuvoUpnpZone:
                 creator = text
             elif tag == "album":
                 album = text
+            elif tag == "description" and description is None:
+                description = text
+            elif tag == "longDescription" and long_description is None:
+                long_description = text
             elif tag in ("albumArtURI", "icon") and text.startswith("http"):
                 image = image or text
 
         nsdk_artist = nsdk_album = nsdk_title = nsdk_icon = None
+        nsdk_description = nsdk_long_description = None
+        nsdk_service = None
         if nsdk_raw:
             try:
                 nsdk = json.loads(html.unescape(nsdk_raw))
@@ -1146,11 +1168,14 @@ class NuvoUpnpZone:
                 nsdk = None
             if isinstance(nsdk, dict):
                 nsdk_title = nsdk.get("title") or None
+                nsdk_description = nsdk.get("description") or None
+                nsdk_long_description = nsdk.get("longDescription") or None
                 nsdk_icon = nsdk.get("icon") if isinstance(nsdk.get("icon"), str) else None
                 meta = (nsdk.get("mediaData") or {}).get("metaData") or {}
                 if isinstance(meta, dict):
                     nsdk_artist = meta.get("artist") or None
                     nsdk_album = meta.get("album") or None
+                    nsdk_service = meta.get("serviceID") or None
 
         self.media_title = title or nsdk_title
         # Never treat the streaming-service id (dc:creator) as the performer.
@@ -1167,6 +1192,25 @@ class NuvoUpnpZone:
             self.media_image_url = image
         elif isinstance(nsdk_icon, str) and nsdk_icon.startswith("http"):
             self.media_image_url = nsdk_icon
+
+        # Spotify's CurrentURIMetaData uses a broadcast item: dc:title is the
+        # performer, dc:description is the song, and longDescription is the
+        # album. upnp:artist is absent, so the assignments above show the
+        # artist as the title and hide the song.
+        service = (creator or nsdk_service or "").lower()
+        song = description or nsdk_description
+        if (
+            song
+            and not artist
+            and not nsdk_artist
+            and service in service_ids
+        ):
+            self.media_title = song
+            performer = title or nsdk_title
+            self.media_artist = performer if performer and performer != song else None
+            self.media_album = (
+                long_description or nsdk_long_description or self.media_album
+            )
 
         # Fill gaps from the stream we pushed (Music Assistant metadata).
         if self._stream_metadata:

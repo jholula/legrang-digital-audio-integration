@@ -572,6 +572,10 @@ class LegrandNuvoZone(MediaPlayerEntity):
         return self._zone.media_position
 
     @property
+    def media_position_updated_at(self):
+        return self._zone.media_position_updated_at
+
+    @property
     def supported_features(self):
         features = (
             MediaPlayerEntityFeature.PLAY
